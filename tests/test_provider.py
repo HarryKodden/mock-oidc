@@ -875,6 +875,65 @@ def test_refresh_token_and_introspection(running_server):
     assert stale.json().get('error') == 'invalid_grant'
 
 
+def test_introspect_passes_entitlement_claims(running_server):
+    """RFC 7662 responses must surface AARC entitlements for G052/G069 AT-P."""
+    import json as _json
+
+    base = running_server
+    redirect_uri = 'https://example.com/callback'
+    entitlement = 'urn:mace:example.org:group:admins'
+    userinfo = _json.dumps({
+        'sub': 'entitlement-user',
+        'email': 'entitlement-user@example.com',
+        'groups': ['admins'],
+        'eduperson_entitlement': [entitlement],
+        'entitlements': [entitlement],
+    })
+
+    r = requests.post(
+        f"{base}/authorize",
+        data={
+            'userinfo': userinfo,
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': redirect_uri,
+            'state': 'ent-state',
+            'response_type': 'code',
+            'scope': 'openid profile',
+        },
+        allow_redirects=False,
+    )
+    assert r.status_code == 302
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers['Location']).query)['code'][0]
+
+    tok = requests.post(
+        f"{base}/token",
+        data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect_uri,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    )
+    assert tok.status_code == 200
+    access_token = tok.json()['access_token']
+
+    intro = requests.post(
+        f"{base}/introspect",
+        data={
+            'token': access_token,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    )
+    assert intro.status_code == 200
+    body = intro.json()
+    assert body.get('active') is True
+    assert body.get('eduperson_entitlement') == [entitlement]
+    assert body.get('entitlements') == [entitlement]
+    assert 'admins' in (body.get('groups') or [])
+
+
 def test_root_callback_uri_and_oauth_callback_page(running_server):
     base = running_server
     cb = provider.oauth_callback_uri()
