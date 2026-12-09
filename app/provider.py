@@ -2045,11 +2045,20 @@ class OIDCHandler(BaseHTTPRequestHandler):
                         "username": payload.get('email') or payload.get('sub'),
                         "sub": payload.get('sub'),
                         "exp": exp,
+                        "iat": payload.get('iat'),
                         "iss": payload.get('iss'),
-                        "aud": aud,
+                        "aud": payload.get('aud'),
                     }
                     if payload.get('scope'):
                         body['scope'] = payload['scope']
+                    # Pass through authorization / profile claims for G052/G069
+                    # proxied introspection (AARC entitlements, etc.).
+                    for claim in (
+                        'email', 'name', 'preferred_username', 'groups', 'roles',
+                        'eduperson_entitlement', 'entitlements', 'acr', 'amr',
+                    ):
+                        if claim in payload:
+                            body[claim] = payload[claim]
             except jwt.InvalidTokenError:
                 body = {"active": False}
 
