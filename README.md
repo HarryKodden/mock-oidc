@@ -206,6 +206,9 @@ Defaults apply when a variable is unset.
 | `ISSUER` | `http://localhost:8888` | Issuer URL (scheme, host, port). Set when behind a proxy or different host. |
 | `CLIENT_ID` | `test-client` | Static OAuth client id; must match when `STRICT_CLIENT_AUTH` is enabled. DCR clients get their own `client_id`. |
 | `CLIENT_SECRET` | `test-secret` | Client secret for the static confidential client. |
+| `CLIENT_REDIRECT_URIS` | *(empty → any)* | Comma-separated redirect URI allowlist for `CLIENT_ID`. Empty keeps legacy mock behaviour (any redirect). Set this for OIDCC (reject unregistered redirects). |
+| `STATIC_CLIENTS` | *(empty)* | JSON array of extra static clients, e.g. `[{"client_id":"oidf-client-2","client_secret":"…","redirect_uris":["https://…/callback"]}]`. |
+| `REQUEST_PARAMETER_SUPPORTED` | `true` | Advertise and honour OIDC `request` objects (unsigned `alg=none` for conformance). |
 | `ACCESS_TOKEN_AUDIENCE` | *(empty → client_id)* | Fixed `aud` claim for access tokens (e.g. API resource URL). When empty, `aud` is the initiating `client_id`. The JWT always also includes a `client_id` claim. |
 | `DCR_ENABLED` | `true` | Advertise `registration_endpoint` and accept `POST /register`. |
 | `DCR_ALLOWED_REDIRECT_URIS` | Cursor callbacks + demo `/callback` | Comma-separated redirect URI allowlist for DCR. Defaults: `http://localhost:8787/callback`, `https://www.cursor.com/agents/mcp/oauth/callback`, plus the demo callback. |

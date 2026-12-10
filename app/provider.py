@@ -47,6 +47,15 @@ ROLES_CLAIM = os.getenv('ROLES_CLAIM', 'groups').lower()
 STRICT_CLIENT_AUTH = os.getenv('STRICT_CLIENT_AUTH', 'true').lower() in ('1','true','yes')
 # Optional fixed audience for access tokens (e.g. MCP resource URL). Empty → aud = client_id.
 ACCESS_TOKEN_AUDIENCE = os.getenv('ACCESS_TOKEN_AUDIENCE', '').strip()
+# Comma-separated redirect URIs for the default CLIENT_ID. Empty → any redirect (legacy mock).
+_CLIENT_REDIRECT_ENV = os.getenv('CLIENT_REDIRECT_URIS', '').strip()
+# Extra static clients as JSON array:
+#   [{"client_id":"oidf-client","client_secret":"oidf-secret","redirect_uris":["https://…/callback"]}]
+_STATIC_CLIENTS_ENV = os.getenv('STATIC_CLIENTS', '').strip()
+# Advertise and honour OIDC request objects (unsigned alg=none for conformance).
+REQUEST_PARAMETER_SUPPORTED = os.getenv('REQUEST_PARAMETER_SUPPORTED', 'true').lower() in (
+    '1', 'true', 'yes',
+)
 # RFC 7591 Dynamic Client Registration
 DCR_ENABLED = os.getenv('DCR_ENABLED', 'true').lower() in ('1', 'true', 'yes')
 # Comma-separated redirect URI allowlist for DCR. Empty → Cursor defaults + demo /callback.
@@ -58,15 +67,41 @@ _CURSOR_REDIRECT_URIS = (
     'http://localhost:8787/callback',
     'https://www.cursor.com/agents/mcp/oauth/callback',
 )
+# Claims that belong on the ID Token by default for the code flow (others → UserInfo).
+_ID_TOKEN_BASE_CLAIMS = frozenset({
+    'iss', 'sub', 'aud', 'exp', 'iat', 'auth_time', 'nonce', 'acr', 'amr', 'azp', 'at_hash', 'c_hash',
+})
 # Per-scope default claims for login forms: DEFAULT_CLAIMS_<SCOPE> env vars (JSON).
 # Placeholders: "$uuid" → fresh UUID; "$email" → givenname-surname@domain;
 # "$given_name" / "$family_name" / "$name" → matching name parts for the same person.
+# OIDC Core §5.1 profile scope → standard claims (OIDCC-5.4 / VerifyScopesReturnedInUserInfoClaims).
+_OIDC_PROFILE_CLAIM_NAMES = (
+    'name', 'family_name', 'given_name', 'middle_name', 'nickname',
+    'preferred_username', 'profile', 'picture', 'website', 'gender',
+    'birthdate', 'zoneinfo', 'locale', 'updated_at',
+)
 _BUILTIN_SCOPE_DEFAULT_CLAIMS = {
     'openid': {'sub': '$uuid'},
     # RFC 6749/OIDC: offline_access indicates consent for refresh tokens.
     # It is intentionally claimless, but must still be advertised in discovery.
     'offline_access': {},
-    'profile': {'name': '$name', 'given_name': '$given_name', 'family_name': '$family_name', 'preferred_username': '$email'},
+    'profile': {
+        'name': '$name',
+        'given_name': '$given_name',
+        'family_name': '$family_name',
+        'middle_name': 'Lee',
+        'nickname': '$given_name',
+        'preferred_username': '$email',
+        'profile': 'https://example.com/$preferred_username',
+        'picture': 'https://example.com/photos/$preferred_username.jpg',
+        'website': 'https://example.com',
+        'gender': 'other',
+        'birthdate': '1990-01-01',
+        'zoneinfo': 'Europe/Amsterdam',
+        'locale': 'en-US',
+        # 0 = placeholder; replaced with unix time in default_userinfo / issuance.
+        'updated_at': 0,
+    },
     'email': {'email': '$email', 'email_verified': True},
 }
 _BUILTIN_SCOPE_DEFAULT_CLAIMS[ROLES_CLAIM] = {ROLES_CLAIM: ['developer']}
@@ -368,6 +403,28 @@ def _random_person() -> dict:
     }
 
 
+def _default_profile_claims(person: dict | None = None) -> dict:
+    """Full OIDC profile-scope claim set for a person (OIDC Core §5.1)."""
+    person = person or _random_person()
+    local = person['preferred_username']
+    return {
+        'name': person['name'],
+        'given_name': person['given_name'],
+        'family_name': person['family_name'],
+        'middle_name': 'Lee',
+        'nickname': person['given_name'],
+        'preferred_username': person['preferred_username'],
+        'profile': f'https://example.com/{local}',
+        'picture': f'https://example.com/photos/{local}.jpg',
+        'website': 'https://example.com',
+        'gender': 'other',
+        'birthdate': '1990-01-01',
+        'zoneinfo': 'Europe/Amsterdam',
+        'locale': 'en-US',
+        'updated_at': int(datetime.now(timezone.utc).timestamp()),
+    }
+
+
 def _expand_placeholder_value(value, person: dict):
     """Expand placeholder tokens in a string using a shared person + fresh UUIDs."""
     if not isinstance(value, str) or '$' not in value:
@@ -418,6 +475,25 @@ def _expand_claim_placeholders(claims: dict, person: dict | None = None) -> dict
 def default_userinfo(scopes: str | list[str] | None = None, overrides: dict | None = None) -> dict:
     """Default claims for login forms; cookie values take precedence when present."""
     info = _expand_claim_placeholders(_configured_default_claims(scopes))
+    if isinstance(scopes, str):
+        scope_names = set(_parse_scopes(scopes))
+    elif scopes is None:
+        scope_names = {'openid'}
+    else:
+        scope_names = {s for s in scopes if s}
+    if 'profile' in scope_names:
+        seed = {
+            'given_name': info.get('given_name') or 'Erin',
+            'family_name': info.get('family_name') or 'Patel',
+            'name': info.get('name') or '',
+            'preferred_username': info.get('preferred_username') or 'user',
+            'email': info.get('email') or f"user@{DEFAULT_EMAIL_DOMAIN}",
+        }
+        if not seed['name']:
+            seed['name'] = f"{seed['given_name']} {seed['family_name']}".strip()
+        for key, value in _default_profile_claims(seed).items():
+            if key == 'updated_at' or info.get(key) in (None, '', 0):
+                info[key] = value
     if overrides:
         info.update(_normalize_claim_keys(overrides))
     return info
@@ -450,7 +526,8 @@ def resolve_form_userinfo(
     """Cookie-backed userinfo for forms, otherwise scope-based configured defaults."""
     saved = _userinfo_from_cookie(cookie_header)
     if saved:
-        return saved
+        # Internal session metadata must not appear in the claims editor.
+        return {k: v for k, v in saved.items() if not str(k).startswith('_')}
     return default_userinfo(scopes, overrides)
 
 
@@ -541,18 +618,57 @@ REFRESH_TOKENS = {}
 PAM_SESSIONS = {}
 # RFC 7591 dynamically registered clients: client_id -> registration record
 REGISTERED_CLIENTS = {}
+# authorization code → access tokens issued (for revoke-on-reuse)
+CODE_ISSUED_TOKENS = {}
+# recently consumed codes kept briefly so reuse can revoke tokens
+CONSUMED_AUTH_CODES = {}
 
 
-def get_client(client_id: str):
-    """Return static or dynamically registered client metadata, or None."""
-    if not client_id:
+def _default_client_redirect_uris():
+    """None = allow any; otherwise an explicit allowlist for CLIENT_ID."""
+    env = os.getenv('CLIENT_REDIRECT_URIS', '').strip()
+    if not env:
         return None
-    if client_id == CLIENT_ID:
-        return {
+    return [u.strip() for u in env.split(',') if u.strip()]
+
+
+def _static_clients_raw() -> list:
+    """Load STATIC_CLIENTS from STATIC_CLIENTS_FILE and/or STATIC_CLIENTS env JSON."""
+    entries: list = []
+    file_path = os.getenv('STATIC_CLIENTS_FILE', '').strip()
+    if file_path:
+        try:
+            with open(file_path, encoding='utf-8') as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, list):
+                entries.extend(parsed)
+            else:
+                logger.warning("STATIC_CLIENTS_FILE must contain a JSON array; ignoring")
+        except FileNotFoundError:
+            logger.warning("STATIC_CLIENTS_FILE not found: %s", file_path)
+        except json.JSONDecodeError as exc:
+            logger.warning("Invalid STATIC_CLIENTS_FILE JSON (%s); ignoring", exc)
+    static_env = os.getenv('STATIC_CLIENTS', '').strip()
+    if static_env:
+        try:
+            parsed = json.loads(static_env)
+            if isinstance(parsed, list):
+                entries.extend(parsed)
+            else:
+                logger.warning("STATIC_CLIENTS must be a JSON array; ignoring")
+        except json.JSONDecodeError as exc:
+            logger.warning("Invalid STATIC_CLIENTS JSON (%s); ignoring", exc)
+    return entries
+
+
+def _load_static_clients() -> dict:
+    """Build client_id → metadata for CLIENT_ID + STATIC_CLIENTS(_FILE)."""
+    clients = {
+        CLIENT_ID: {
             'client_id': CLIENT_ID,
             'client_secret': CLIENT_SECRET,
-            'token_endpoint_auth_method': 'client_secret_post',
-            'redirect_uris': None,  # static mock client: any redirect_uri accepted
+            'token_endpoint_auth_method': 'client_secret_basic',
+            'redirect_uris': _default_client_redirect_uris(),
             'grant_types': [
                 'authorization_code',
                 'refresh_token',
@@ -562,6 +678,42 @@ def get_client(client_id: str):
             'response_types': ['code'],
             'client_name': 'static',
         }
+    }
+    for entry in _static_clients_raw():
+        if not isinstance(entry, dict):
+            continue
+        cid = entry.get('client_id')
+        if not cid:
+            continue
+        redirects = entry.get('redirect_uris')
+        if redirects is not None and not isinstance(redirects, list):
+            redirects = None
+        clients[cid] = {
+            'client_id': cid,
+            'client_secret': entry.get('client_secret') or '',
+            'token_endpoint_auth_method': entry.get(
+                'token_endpoint_auth_method', 'client_secret_basic'
+            ),
+            'redirect_uris': redirects,
+            'grant_types': entry.get('grant_types') or [
+                'authorization_code',
+                'refresh_token',
+            ],
+            'response_types': entry.get('response_types') or ['code'],
+            'client_name': entry.get('client_name') or cid,
+        }
+    return clients
+
+
+STATIC_CLIENTS = _load_static_clients()
+
+
+def get_client(client_id: str):
+    """Return static or dynamically registered client metadata, or None."""
+    if not client_id:
+        return None
+    if client_id in STATIC_CLIENTS:
+        return STATIC_CLIENTS[client_id]
     return REGISTERED_CLIENTS.get(client_id)
 
 
@@ -573,7 +725,7 @@ def is_public_client(client: dict | None) -> bool:
 
 
 def client_redirect_allowed(client: dict | None, redirect_uri: str) -> bool:
-    """Validate redirect_uri against registered client allowlist (static client: any)."""
+    """Validate redirect_uri against registered client allowlist (None = any)."""
     if not redirect_uri:
         return False
     if not client:
@@ -582,6 +734,169 @@ def client_redirect_allowed(client: dict | None, redirect_uri: str) -> bool:
     if allowed is None:
         return True
     return redirect_uri in allowed
+
+
+def build_authorization_error_redirect(
+    redirect_uri: str, *, error: str, error_description: str = '', state: str = ''
+) -> str:
+    """Redirect back to the client with an OAuth/OIDC error response."""
+    params = [('error', error)]
+    if error_description:
+        params.append(('error_description', error_description))
+    if state:
+        params.append(('state', state))
+    sep = '&' if urlparse(redirect_uri).query else '?'
+    return f"{redirect_uri}{sep}{urlencode(params)}"
+
+
+def apply_request_object(params: dict) -> dict:
+    """
+    Merge OIDC `request` JWT claims into authorize params.
+
+    Request-object values override query/form parameters (OIDC Core §6.1).
+    Unsigned (alg=none) objects are accepted when REQUEST_PARAMETER_SUPPORTED.
+
+    If redirect_uri (or other OAuth params) appear in both the URL and the Request
+    Object with different values, raise ValueError — callers must show an error
+    page and must not redirect (OIDCC ensure-request-object-with-redirect-uri).
+    """
+    request_jwt = (params.get('request') or [''])[0]
+    if not request_jwt:
+        return params
+    if not REQUEST_PARAMETER_SUPPORTED:
+        return params
+    try:
+        header = jwt.get_unverified_header(request_jwt)
+        alg = (header.get('alg') or 'none').lower()
+        if alg == 'none':
+            claims = jwt.decode(
+                request_jwt,
+                key='',
+                algorithms=['none'],
+                options={
+                    "verify_signature": False,
+                    "verify_aud": False,
+                    "verify_exp": False,
+                },
+            )
+        else:
+            # Signed request objects are not implemented yet — ignore rather than crash.
+            logger.warning("Ignoring signed request object (alg=%s)", alg)
+            return params
+    except Exception as exc:
+        logger.warning("Failed to parse request object: %s", exc)
+        return params
+
+    # Detect mismatches before overlay (query/form vs request object).
+    compare_keys = ('redirect_uri', 'client_id', 'response_type')
+    for key in compare_keys:
+        if key not in claims:
+            continue
+        outer = (params.get(key) or [None])[0]
+        inner = claims.get(key)
+        if outer is None or outer == '':
+            continue
+        if str(outer) != str(inner):
+            raise ValueError(
+                f"request object {key} mismatch: query/form={outer!r} request={inner!r}"
+            )
+
+    merged = {k: list(v) if isinstance(v, list) else [v] for k, v in params.items()}
+    skip = {'iss', 'aud', 'exp', 'iat', 'nbf', 'jti'}
+    for key, value in claims.items():
+        if key in skip:
+            continue
+        if isinstance(value, list):
+            merged[key] = value
+        elif isinstance(value, (dict, bool, int, float)):
+            # claims / max_age etc. — keep structured values as single-element list
+            merged[key] = [value]
+        else:
+            merged[key] = ['' if value is None else str(value)]
+    return merged
+
+
+def _session_from_cookie(cookie_header: str) -> dict | None:
+    """Return {claims, auth_time} from the mock_oidc_userinfo cookie, if present."""
+    saved = _userinfo_from_cookie(cookie_header)
+    if not isinstance(saved, dict) or not saved:
+        return None
+    claims = dict(saved)
+    auth_time = claims.pop('_auth_time', None)
+    try:
+        auth_time = int(auth_time) if auth_time is not None else None
+    except (TypeError, ValueError):
+        auth_time = None
+    return {'claims': claims, 'auth_time': auth_time}
+
+
+def _prompt_values(prompt: str | None) -> set[str]:
+    return {p for p in (prompt or '').split() if p}
+
+
+def _revoke_tokens_for_code(code: str) -> None:
+    """Revoke access tokens previously issued for an authorization code."""
+    for token in CODE_ISSUED_TOKENS.pop(code, []) or []:
+        rec = TOKEN_DATA.get(token)
+        if rec is not None:
+            rec['revoked'] = True
+    CONSUMED_AUTH_CODES.pop(code, None)
+
+
+def _parse_claims_request(claims_request) -> dict:
+    """Normalize the OIDC `claims` request parameter to a dict."""
+    if not claims_request:
+        return {}
+    if isinstance(claims_request, dict):
+        return claims_request
+    if isinstance(claims_request, str):
+        try:
+            parsed = json.loads(claims_request)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _ensure_essential_userinfo_claims(custom_claims: dict, claims_request, scope: str) -> dict:
+    """Fill essential / scope-based UserInfo claims when missing."""
+    out = dict(custom_claims or {})
+    person = _random_person()
+    req = _parse_claims_request(claims_request)
+    userinfo_req = req.get('userinfo') if isinstance(req, dict) else None
+    if isinstance(userinfo_req, dict):
+        for claim, rule in userinfo_req.items():
+            essential = False
+            if isinstance(rule, dict):
+                essential = bool(rule.get('essential'))
+            elif rule is None or rule is True:
+                essential = True
+            if not essential:
+                continue
+            key = str(claim).lower()
+            if out.get(key):
+                continue
+            if key == 'name':
+                out[key] = person['name']
+            elif key in person:
+                out[key] = person[key]
+            elif key == 'email':
+                out[key] = person['email']
+            else:
+                out[key] = person.get('name') or out.get('sub') or 'value'
+    # OIDCC profile scope: return the full §5.1 claim set (OIDCC-5.4).
+    if 'profile' in _parse_scopes(scope):
+        # Prefer names already present in out so filled claims stay consistent.
+        seed = dict(person)
+        for k in ('given_name', 'family_name', 'name', 'preferred_username', 'email'):
+            if out.get(k):
+                seed[k] = out[k]
+        if seed.get('given_name') and seed.get('family_name') and not out.get('name'):
+            seed['name'] = f"{seed['given_name']} {seed['family_name']}"
+        for key, value in _default_profile_claims(seed).items():
+            if key == 'updated_at' or out.get(key) in (None, '', 0):
+                out[key] = value
+    return out
 
 
 def _authenticate_client(handler, params, *, optional_secret: bool = False) -> tuple[dict | None, str | None]:
@@ -617,7 +932,7 @@ def _authenticate_client(handler, params, *, optional_secret: bool = False) -> t
                 'client_id': client_id,
                 'client_secret': client_secret or '',
                 'token_endpoint_auth_method': 'client_secret_post',
-                'redirect_uris': None,
+                'redirect_uris': _default_client_redirect_uris(),
             }, None
         return None, 'invalid_client'
 
@@ -653,70 +968,123 @@ def build_token_response(
     client_ip_log,
     scope: str = '',
     nonce: str = '',
+    auth_time: int | None = None,
+    acr: str | None = None,
+    require_auth_time: bool = False,
+    auth_code: str | None = None,
 ):
-    """Issue access/id token (+ optional refresh). Mutates TOKEN_DATA / REFRESH_TOKENS. Returns JSON dict.
+    """Issue access + id tokens (+ optional refresh). Mutates TOKEN_DATA / REFRESH_TOKENS.
 
-    When nonce was supplied on /authorize, it is included as an OIDC ID Token claim
-    (this mock uses the same JWT for access_token and id_token).
+    Access token may carry richer claims for this mock; the ID Token only includes
+    OIDC ID Token claims (plus auth_time/acr/nonce when required) so code-flow
+    profile/email claims are returned from UserInfo instead.
     """
     now_tok = datetime.now(timezone.utc)
     ttl = timedelta(seconds=ACCESS_TOKEN_TTL_SEC)
     audience = resolve_access_token_audience(client_id)
     scope_str = _normalize_scope_string(scope)
-    payload = {
+    scopes = set(_parse_scopes(scope_str))
+    cc = dict(custom_claims) if isinstance(custom_claims, dict) else {}
+    sub = cc.get('sub') or user_email
+
+    access_payload = {
         "iss": ISSUER,
-        "sub": user_email,
+        "sub": sub,
         "aud": audience,
         "exp": int((now_tok + ttl).timestamp()),
         "iat": int(now_tok.timestamp()),
-        "email": user_email,
-        ROLES_CLAIM: user_roles,
         "client_id": client_id,
     }
     if scope_str:
-        payload["scope"] = scope_str
-    payload.update(custom_claims)
-    # Authorize-request nonce wins over any form claim of the same name (OIDC ID Token).
-    if nonce:
-        payload["nonce"] = nonce
+        access_payload["scope"] = scope_str
+    if user_roles:
+        access_payload[ROLES_CLAIM] = user_roles
+    # Keep non-ID-token claims on the access token / TOKEN_DATA for UserInfo.
+    for key, value in cc.items():
+        if key.startswith('_'):
+            continue
+        access_payload[key] = value
+    if 'email' not in access_payload and user_email and '@' in str(user_email):
+        access_payload['email'] = user_email
 
-    token = jwt.encode(
-        payload, RSA_PRIVATE_KEY, algorithm="RS256",
-        headers={"kid": JWT_KEY_ID}
+    id_payload = {
+        "iss": ISSUER,
+        "sub": sub,
+        "aud": client_id,
+        "exp": int((now_tok + ttl).timestamp()),
+        "iat": int(now_tok.timestamp()),
+    }
+    if nonce:
+        id_payload["nonce"] = nonce
+    if require_auth_time or auth_time is not None:
+        id_payload["auth_time"] = int(auth_time if auth_time is not None else now_tok.timestamp())
+    if acr:
+        id_payload["acr"] = acr
+
+    access_token = jwt.encode(
+        access_payload, RSA_PRIVATE_KEY, algorithm="RS256",
+        headers={"kid": JWT_KEY_ID},
+    )
+    id_token = jwt.encode(
+        id_payload, RSA_PRIVATE_KEY, algorithm="RS256",
+        headers={"kid": JWT_KEY_ID},
     )
 
-    TOKEN_DATA[token] = {
+    token_record = {
         'username': user_email,
-        'email': user_email,
+        'email': access_payload.get('email', user_email),
         'roles': user_roles,
-        'sub': user_email,
+        'sub': sub,
         'scope': scope_str,
+        'scopes': sorted(scopes),
         'client_id': client_id,
-        'expires': now_tok + ttl
+        'expires': now_tok + ttl,
+        'revoked': False,
+        'auth_time': id_payload.get('auth_time'),
     }
-    TOKEN_DATA[token].update(custom_claims)
+    for key, value in cc.items():
+        if key.startswith('_'):
+            continue
+        token_record[key] = value
+    # Ensure full profile-scope claim set is available to UserInfo when scoped.
+    if 'profile' in scopes:
+        seed = {
+            'given_name': token_record.get('given_name') or 'Erin',
+            'family_name': token_record.get('family_name') or 'Patel',
+            'name': token_record.get('name') or '',
+            'preferred_username': token_record.get('preferred_username') or 'user',
+            'email': token_record.get('email') or f"{sub}@{DEFAULT_EMAIL_DOMAIN}",
+        }
+        if not seed['name']:
+            seed['name'] = f"{seed['given_name']} {seed['family_name']}".strip() or str(sub)
+        for key, value in _default_profile_claims(seed).items():
+            if key == 'updated_at' or token_record.get(key) in (None, '', 0):
+                token_record[key] = value
+    TOKEN_DATA[access_token] = token_record
+    if auth_code:
+        CODE_ISSUED_TOKENS.setdefault(auth_code, []).append(access_token)
 
-    logger.info(f"Token generated for {user_email} from {client_ip_log} - token_id: {token[:20]}...")
+    logger.info(f"Token generated for {user_email} from {client_ip_log} - token_id: {access_token[:20]}...")
 
     response = {
-        "access_token": token,
+        "access_token": access_token,
         "token_type": "Bearer",
         "expires_in": ACCESS_TOKEN_TTL_SEC,
-        "id_token": token,
+        "id_token": id_token,
     }
     if scope_str:
         response["scope"] = scope_str
 
     if issue_refresh:
         rt = secrets.token_urlsafe(48)
-        cc_store = dict(custom_claims) if isinstance(custom_claims, dict) else {}
         REFRESH_TOKENS[rt] = {
             'client_id': client_id,
             'audience': audience,
             'user_email': user_email,
             'user_roles': user_roles,
-            'custom_claims': cc_store,
+            'custom_claims': cc,
             'scope': scope_str,
+            'auth_time': id_payload.get('auth_time'),
             'expires': now_tok + timedelta(seconds=REFRESH_TOKEN_TTL_SEC),
         }
         response["refresh_token"] = rt
@@ -745,6 +1113,7 @@ def redeem_authorization_code_for_callback(code: str, redirect_uri: str):
         )
 
     del AUTH_CODES[code]
+    CONSUMED_AUTH_CODES[code] = {'consumed_at': datetime.now(timezone.utc)}
     custom_claims = code_data.get('custom_claims', {}) or {}
     user_email = code_data.get('username', '')
     if isinstance(custom_claims, dict):
@@ -753,12 +1122,20 @@ def redeem_authorization_code_for_callback(code: str, redirect_uri: str):
     client_id = code_data.get('client_id', CLIENT_ID)
     scope = code_data.get('scope', '') or ''
     nonce = code_data.get('nonce', '') or ''
+    auth_time = code_data.get('auth_time')
+    max_age = code_data.get('max_age')
+    acr_values = code_data.get('acr_values') or ''
+    acr = acr_values.split()[0] if isinstance(acr_values, str) and acr_values.strip() else None
     issue_refresh = should_issue_refresh_token(scope)
 
     response = build_token_response(
         user_email, client_id, user_roles, custom_claims, issue_refresh, 'oauth-callback',
         scope=scope,
         nonce=nonce,
+        auth_time=auth_time,
+        acr=acr,
+        require_auth_time=max_age is not None,
+        auth_code=code,
     )
     at = response['access_token']
     payload = jwt.decode(at, RSA_PUBLIC_KEY, algorithms=['RS256'], options={'verify_aud': False})
@@ -777,7 +1154,8 @@ def redeem_authorization_code_for_callback(code: str, redirect_uri: str):
 _TEMPLATE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'templates'))
 TEMPLATES = Environment(
     loader=FileSystemLoader(_TEMPLATE_DIR),
-    autoescape=select_autoescape(['html', 'xml'])
+    autoescape=select_autoescape(['html', 'xml']),
+    auto_reload=True,
 )
 
 class OIDCHandler(BaseHTTPRequestHandler):
@@ -905,6 +1283,8 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self.handle_client_registration()
         elif parsed_path.path == '/authorize':
             self.handle_authorize_post()
+        elif parsed_path.path == '/userinfo':
+            self.send_userinfo()
         elif parsed_path.path == '/device':
             self.send_device_authorization()
         elif parsed_path.path == '/device/verify':
@@ -952,64 +1332,108 @@ class OIDCHandler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
     
-    def handle_authorize(self):
-        """Handle authorization request - show login form"""
-        parsed_path = urlparse(self.path)
-        params = parse_authorize_query(parsed_path.query)
-        client_ip = self.client_address[0] if self.client_address else 'unknown'
+    def _authorize_params_from_request(self, params: dict) -> dict:
+        """Normalize authorize params and merge an OIDC request object when present."""
+        return apply_request_object(params)
 
-        client_id = params.get('client_id', [''])[0]
-        redirect_uri = params.get('redirect_uri', [''])[0]
-        state = params.get('state', [''])[0]
-        response_type = params.get('response_type', [''])[0]
-        code_challenge = params.get('code_challenge', [''])[0]
-        code_challenge_method = params.get('code_challenge_method', [''])[0]
-        scope = params.get('scope', [''])[0]
-        nonce = params.get('nonce', [''])[0]
-        if code_challenge and not code_challenge_method:
-            code_challenge_method = "S256"
+    def _send_authorize_error_page(self, message: str, status: int = 400):
+        """HTML error page for authorize failures that must not redirect."""
+        try:
+            template = TEMPLATES.get_template('error.html')
+            html = template.render(base_path=BASE_PATH, message=message)
+        except Exception:
+            html = (
+                f"<html><body><h1>Authorization Error</h1>"
+                f"<p>{message}</p></body></html>"
+            )
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write(html.encode())
 
-        logger.info(
-            f"Authorization request from {client_ip} - client_id: {client_id}, "
-            f"response_type: {response_type}, scope: {scope or 'openid'}, "
-            f"nonce: {'set' if nonce else 'none'}"
-        )
-
+    def _validate_authorize_client(self, client_id: str, redirect_uri: str, client_ip: str):
+        """
+        Validate client_id + redirect_uri for /authorize.
+        Returns (client, error_response_already_sent).
+        """
         if not redirect_uri:
             logger.error(f"Missing redirect_uri in authorization request from {client_ip}")
             self.send_response(400)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps({"error": "invalid_request"}).encode())
-            return
+            return None, True
 
         client = get_client(client_id)
         if client_id and client is None and STRICT_CLIENT_AUTH:
             logger.error(f"Unknown client_id in authorization request from {client_ip}: {client_id}")
             self._send_json_error(400, {"error": "invalid_client", "error_description": "unknown client_id"})
-            return
+            return None, True
+        if client is None and not STRICT_CLIENT_AUTH and client_id:
+            # Permissive unknown client — still require an explicit redirect allowlist
+            # when CLIENT_REDIRECT_URIS is configured, otherwise keep legacy "any".
+            client = {
+                'client_id': client_id,
+                'client_secret': '',
+                'token_endpoint_auth_method': 'client_secret_post',
+                'redirect_uris': _default_client_redirect_uris(),
+            }
         if client and not client_redirect_allowed(client, redirect_uri):
+            # OIDC: MUST NOT redirect to an unregistered redirect_uri — show error page.
             logger.error(f"redirect_uri not allowed for client {client_id} from {client_ip}")
-            self._send_json_error(400, {
-                "error": "invalid_request",
-                "error_description": "redirect_uri not registered for this client",
-            })
-            return
+            self._send_authorize_error_page(
+                "redirect_uri not registered for this client"
+            )
+            return None, True
+        return client, False
 
-        # Public / DCR clients must use PKCE S256
-        if is_public_client(client):
-            method = (code_challenge_method or '').upper()
-            if not code_challenge or method != 'S256':
-                logger.error(f"Public client requires PKCE S256 from {client_ip}")
-                self._send_json_error(400, {
-                    "error": "invalid_request",
-                    "error_description": "public clients must use PKCE with code_challenge_method=S256",
-                })
-                return
-        
+    def _issue_authorization_code(
+        self,
+        *,
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        code_challenge_method,
+        scope,
+        nonce,
+        username,
+        roles,
+        custom_claims,
+        auth_time,
+        max_age,
+        acr_values,
+        claims_request,
+    ):
+        auth_code = secrets.token_urlsafe(32)
+        AUTH_CODES[auth_code] = {
+            'client_id': client_id,
+            'redirect_uri': redirect_uri,
+            'code_challenge': code_challenge,
+            'code_challenge_method': code_challenge_method,
+            'scope': scope,
+            'nonce': nonce,
+            'username': username,
+            'roles': roles,
+            'custom_claims': custom_claims,
+            'auth_time': auth_time,
+            'max_age': max_age,
+            'acr_values': acr_values,
+            'claims_request': claims_request,
+            'expires': datetime.now(timezone.utc) + timedelta(minutes=5),
+        }
+        return auth_code
+
+    def _render_authorize_form(self, *, client_id, redirect_uri, state, response_type,
+                               code_challenge, code_challenge_method, scope, nonce,
+                               prompt='', max_age='', acr_values='', request_jwt='',
+                               claims=''):
         saved_userinfo = resolve_form_userinfo(self.headers.get('Cookie', ''), scopes=scope)
-
-        # Render authorize template
+        claims_value = claims
+        if isinstance(claims_value, (dict, list)):
+            claims_value = json.dumps(claims_value)
+        elif claims_value is None:
+            claims_value = ''
         try:
             template = TEMPLATES.get_template('authorize.html')
             html = template.render(
@@ -1021,6 +1445,11 @@ class OIDCHandler(BaseHTTPRequestHandler):
                 code_challenge_method=code_challenge_method,
                 scope=scope,
                 nonce=nonce,
+                prompt=prompt,
+                max_age=max_age,
+                acr_values=acr_values,
+                request=request_jwt,
+                claims=claims_value,
                 base_path=BASE_PATH,
                 saved_userinfo=saved_userinfo,
                 default_claims=_configured_default_claims(scope),
@@ -1029,27 +1458,186 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'text/html')
             self.end_headers()
             self.wfile.write(html.encode())
-            return
-        except Exception as e:
-            # Log the exception to aid debugging, then fallback to minimal inline form
+        except Exception:
             logger.exception("Failed to render 'authorize.html' template")
-            html = f"<html><body><form method=\"POST\" action=\"{BASE_PATH + '/authorize' if BASE_PATH else '/authorize'}\"><input name=\"client_id\" value=\"{client_id}\"/></form></body></html>"
+            html = (
+                f"<html><body><form method=\"POST\" action=\"{BASE_PATH + '/authorize' if BASE_PATH else '/authorize'}\">"
+                f"<input name=\"client_id\" value=\"{client_id}\"/></form></body></html>"
+            )
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
             self.end_headers()
             self.wfile.write(html.encode())
-    
-    def handle_authorize_post(self):
-        """Handle login form submission"""
+
+    def handle_authorize(self):
+        """Handle authorization request — show login form or silent/error redirect."""
+        parsed_path = urlparse(self.path)
+        raw = parse_authorize_query(parsed_path.query)
+        try:
+            params = self._authorize_params_from_request(raw)
+        except ValueError as exc:
+            logger.error("Authorize request object rejected: %s", exc)
+            self._send_authorize_error_page(str(exc))
+            return
+        self._process_authorize(params)
+
+    def _process_authorize(self, params: dict):
         client_ip = self.client_address[0] if self.client_address else 'unknown'
 
-        # Read POST data
+        client_id = params.get('client_id', [''])[0]
+        redirect_uri = params.get('redirect_uri', [''])[0]
+        state = params.get('state', [''])[0]
+        response_type = params.get('response_type', [''])[0]
+        code_challenge = params.get('code_challenge', [''])[0]
+        code_challenge_method = params.get('code_challenge_method', [''])[0]
+        scope = params.get('scope', [''])[0]
+        nonce = params.get('nonce', [''])[0]
+        prompt = params.get('prompt', [''])[0]
+        max_age_raw = params.get('max_age', [''])[0]
+        acr_values = params.get('acr_values', [''])[0]
+        request_jwt = params.get('request', [''])[0]
+        claims_request = params.get('claims', [None])[0]
+        if code_challenge and not code_challenge_method:
+            code_challenge_method = "S256"
+
+        logger.info(
+            f"Authorization request from {client_ip} - client_id: {client_id}, "
+            f"response_type: {response_type}, scope: {scope or 'openid'}, "
+            f"prompt: {prompt or '-'}, max_age: {max_age_raw or '-'}, "
+            f"nonce: {'set' if nonce else 'none'}"
+        )
+
+        client, done = self._validate_authorize_client(client_id, redirect_uri, client_ip)
+        if done:
+            return
+
+        if not response_type:
+            err = build_authorization_error_redirect(
+                redirect_uri, error='invalid_request',
+                error_description='missing response_type', state=state,
+            )
+            self.send_response(302)
+            self.send_header('Location', err)
+            self.end_headers()
+            return
+
+        if is_public_client(client):
+            method = (code_challenge_method or '').upper()
+            if not code_challenge or method != 'S256':
+                logger.error(f"Public client requires PKCE S256 from {client_ip}")
+                self._send_json_error(400, {
+                    "error": "invalid_request",
+                    "error_description": "public clients must use PKCE with code_challenge_method=S256",
+                })
+                return
+
+        prompts = _prompt_values(prompt)
+        session = _session_from_cookie(self.headers.get('Cookie', ''))
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        try:
+            max_age = int(max_age_raw) if str(max_age_raw) != '' else None
+        except (TypeError, ValueError):
+            max_age = None
+
+        session_ok = bool(session and session.get('claims'))
+        if session_ok and max_age is not None:
+            auth_time = session.get('auth_time')
+            if auth_time is None or (now_ts - int(auth_time)) > max_age:
+                session_ok = False
+
+        if 'none' in prompts:
+            if not session_ok:
+                err = build_authorization_error_redirect(
+                    redirect_uri,
+                    error='login_required',
+                    error_description='prompt=none but user is not authenticated',
+                    state=state,
+                )
+                self.send_response(302)
+                self.send_header('Location', err)
+                self.end_headers()
+                return
+            # Silent auth — issue code from existing session without UI.
+            claims = dict(session['claims'])
+            username = claims.get('email') or claims.get('sub') or 'user'
+            roles = claims.get(ROLES_CLAIM) or claims.get('groups') or claims.get('roles') or ['user']
+            if isinstance(roles, str):
+                roles = [r.strip() for r in roles.split(',') if r.strip()]
+            auth_time = session.get('auth_time') or now_ts
+            auth_code = self._issue_authorization_code(
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                state=state,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                scope=scope,
+                nonce=nonce,
+                username=username,
+                roles=roles,
+                custom_claims=claims,
+                auth_time=auth_time,
+                max_age=max_age,
+                acr_values=acr_values,
+                claims_request=claims_request,
+            )
+            redirect_url = build_authorization_redirect(redirect_uri, code=auth_code, state=state)
+            self.send_response(302)
+            self.send_header('Location', redirect_url)
+            self.end_headers()
+            return
+
+        # prompt=login or max_age force → always show UI (ignore silent session).
+        claims_for_form = claims_request
+        if isinstance(claims_for_form, dict):
+            claims_for_form = json.dumps(claims_for_form)
+        elif claims_for_form is None:
+            claims_for_form = ''
+        self._render_authorize_form(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            response_type=response_type,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            scope=scope,
+            nonce=nonce,
+            prompt=prompt,
+            max_age='' if max_age is None else str(max_age),
+            acr_values=acr_values if isinstance(acr_values, str) else '',
+            request_jwt=request_jwt if isinstance(request_jwt, str) else '',
+            claims=claims_for_form if isinstance(claims_for_form, str) else '',
+        )
+
+    def handle_authorize_post(self):
+        """Handle login form submission or OAuth authorize POST (OIDC Core)."""
+        client_ip = self.client_address[0] if self.client_address else 'unknown'
+
         content_length = int(self.headers.get('Content-Length', 0))
         post_data = self.rfile.read(content_length).decode('utf-8')
-        post_params = parse_qs(post_data)
+        post_params = parse_qs(post_data, keep_blank_values=True)
+        # Preserve opaque values that may contain '+'
+        for name in _OPAQUE_AUTHORIZE_PARAMS:
+            if name in post_params and post_data:
+                # Prefer opaque parse from raw body when present
+                opaque = _query_param_opaque(post_data, name)
+                if opaque:
+                    post_params[name] = [opaque]
+        try:
+            post_params = self._authorize_params_from_request(post_params)
+        except ValueError as exc:
+            logger.error("Authorize POST request object rejected: %s", exc)
+            self._send_authorize_error_page(str(exc))
+            return
 
-        # Read free-form userinfo JSON (preferred) or fall back to legacy username/roles
         userinfo_text = post_params.get('userinfo', [''])[0]
+        username_field = post_params.get('username', [''])[0]
+        is_login_submit = bool(userinfo_text or username_field)
+
+        # OAuth authorize via POST without login credentials → same as GET /authorize
+        if not is_login_submit and post_params.get('response_type', [''])[0]:
+            self._process_authorize(post_params)
+            return
+
         username = ''
         roles = []
         custom_claims = {}
@@ -1059,101 +1647,36 @@ class OIDCHandler(BaseHTTPRequestHandler):
                 parsed = json.loads(userinfo_text)
                 if isinstance(parsed, dict):
                     custom_claims = _normalize_claim_keys(parsed)
-                    # extract username/email if present
                     username = parsed.get('email') or parsed.get('sub') or ''
-                    # extract groups/roles if present
-                    groups = parsed.get('groups') or parsed.get('roles')
+                    groups = parsed.get('groups') or parsed.get('roles') or parsed.get(ROLES_CLAIM)
                     if isinstance(groups, list):
                         roles = groups
                     elif isinstance(groups, str):
                         roles = [g.strip() for g in groups.split(',') if g.strip()]
                 else:
-                    # invalid structure
                     logger.warning(f"Invalid userinfo JSON structure from {client_ip}")
             except Exception as e:
                 logger.warning(f"Failed to parse userinfo JSON from {client_ip}: {e}")
 
-        # legacy fallback: support username + roles fields for compatibility
         if not userinfo_text:
-            username = post_params.get('username', [''])[0]
+            username = username_field
             roles_input = post_params.get('roles', ['admin'])[0]
             roles = [role.strip() for role in roles_input.split(',') if role.strip()]
             if not roles:
                 roles = ['user']
+            if username and not custom_claims:
+                custom_claims = {'sub': username, 'email': username, ROLES_CLAIM: roles}
+
+        # Selenium / OIDF often fills username+password; map into claims when JSON absent.
+        if username_field and not custom_claims.get('sub'):
+            custom_claims.setdefault('sub', username_field)
+            custom_claims.setdefault('email', username_field)
+            username = username or username_field
 
         logger.info(f"Login attempt from {client_ip} - username: {username}, roles: {roles}")
 
-        # Require at least a username/sub/email
-        if username:
-            # Get OAuth parameters from POST body (hidden form fields)
-            client_id = post_params.get('client_id', [''])[0]
-            redirect_uri = post_params.get('redirect_uri', [''])[0]
-            state = post_params.get('state', [''])[0]
-            code_challenge = post_params.get('code_challenge', [''])[0]
-            code_challenge_method = post_params.get('code_challenge_method', [''])[0]
-            scope = post_params.get('scope', [''])[0]
-            nonce = post_params.get('nonce', [''])[0]
-            if code_challenge and not code_challenge_method:
-                code_challenge_method = "S256"
-
-            client = get_client(client_id)
-            if client_id and client is None and STRICT_CLIENT_AUTH:
-                self._send_json_error(400, {"error": "invalid_client", "error_description": "unknown client_id"})
-                return
-            if client and not client_redirect_allowed(client, redirect_uri):
-                self._send_json_error(400, {
-                    "error": "invalid_request",
-                    "error_description": "redirect_uri not registered for this client",
-                })
-                return
-            if is_public_client(client):
-                method = (code_challenge_method or '').upper()
-                if not code_challenge or method != 'S256':
-                    self._send_json_error(400, {
-                        "error": "invalid_request",
-                        "error_description": "public clients must use PKCE with code_challenge_method=S256",
-                    })
-                    return
-
-            # Generate authorization code
-            auth_code = secrets.token_urlsafe(32)
-
-            # Store code with associated data (expires in 5 minutes)
-            AUTH_CODES[auth_code] = {
-                'client_id': client_id,
-                'redirect_uri': redirect_uri,
-                'code_challenge': code_challenge,
-                'code_challenge_method': code_challenge_method,
-                'scope': scope,
-                'nonce': nonce,
-                'username': username,
-                'roles': roles,
-                'custom_claims': custom_claims,
-                'expires': datetime.now(timezone.utc) + timedelta(minutes=5)
-            }
-
-            redirect_url = build_authorization_redirect(redirect_uri, code=auth_code, state=state)
-            logger.info(
-                f"Login successful for {username} from {client_ip} - roles: {roles}, "
-                f"redirecting to: {redirect_uri} (state_len={len(state)})"
-            )
-
-            # Set cookie with userinfo JSON for SSO-like prefill (encode safely)
-            try:
-                cookie_value = quote(json.dumps(custom_claims)) if custom_claims else quote(json.dumps({"sub": username, "email": username, "groups": roles}))
-                cookie_path = BASE_PATH or '/'
-                self.send_response(302)
-                self.send_header('Location', redirect_url)
-                self.send_header('Set-Cookie', f"mock_oidc_userinfo={cookie_value}; Path={cookie_path}; HttpOnly; SameSite=Lax")
-                self.end_headers()
-            except Exception:
-                # Fallback to redirect without cookie if something goes wrong
-                self.send_response(302)
-                self.send_header('Location', redirect_url)
-                self.end_headers()
-        else:
+        if not username:
             logger.warning(f"Login failed from {client_ip} - username is required")
-            # Render error template if available
             try:
                 template = TEMPLATES.get_template('error.html')
                 html = template.render(base_path=BASE_PATH)
@@ -1168,6 +1691,78 @@ class OIDCHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": "username_required"}).encode())
                 return
+
+        client_id = post_params.get('client_id', [''])[0]
+        redirect_uri = post_params.get('redirect_uri', [''])[0]
+        state = post_params.get('state', [''])[0]
+        code_challenge = post_params.get('code_challenge', [''])[0]
+        code_challenge_method = post_params.get('code_challenge_method', [''])[0]
+        scope = post_params.get('scope', [''])[0]
+        nonce = post_params.get('nonce', [''])[0]
+        max_age_raw = post_params.get('max_age', [''])[0]
+        acr_values = post_params.get('acr_values', [''])[0]
+        claims_request = post_params.get('claims', [None])[0]
+        if code_challenge and not code_challenge_method:
+            code_challenge_method = "S256"
+        try:
+            max_age = int(max_age_raw) if str(max_age_raw) != '' else None
+        except (TypeError, ValueError):
+            max_age = None
+
+        client, done = self._validate_authorize_client(client_id, redirect_uri, client_ip)
+        if done:
+            return
+        if is_public_client(client):
+            method = (code_challenge_method or '').upper()
+            if not code_challenge or method != 'S256':
+                self._send_json_error(400, {
+                    "error": "invalid_request",
+                    "error_description": "public clients must use PKCE with code_challenge_method=S256",
+                })
+                return
+
+        auth_time = int(datetime.now(timezone.utc).timestamp())
+        auth_code = self._issue_authorization_code(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            scope=scope,
+            nonce=nonce,
+            username=username,
+            roles=roles,
+            custom_claims=custom_claims,
+            auth_time=auth_time,
+            max_age=max_age,
+            acr_values=acr_values if isinstance(acr_values, str) else '',
+            claims_request=claims_request,
+        )
+
+        redirect_url = build_authorization_redirect(redirect_uri, code=auth_code, state=state)
+        logger.info(
+            f"Login successful for {username} from {client_ip} - roles: {roles}, "
+            f"redirecting to: {redirect_uri} (state_len={len(state)})"
+        )
+
+        cookie_claims = dict(custom_claims) if custom_claims else {
+            "sub": username, "email": username, ROLES_CLAIM: roles,
+        }
+        cookie_claims['_auth_time'] = auth_time
+        try:
+            cookie_value = quote(json.dumps(cookie_claims))
+            cookie_path = BASE_PATH or '/'
+            self.send_response(302)
+            self.send_header('Location', redirect_url)
+            self.send_header(
+                'Set-Cookie',
+                f"mock_oidc_userinfo={cookie_value}; Path={cookie_path}; HttpOnly; SameSite=Lax",
+            )
+            self.end_headers()
+        except Exception:
+            self.send_response(302)
+            self.send_header('Location', redirect_url)
+            self.end_headers()
 
     def _send_json_error(self, status: int, body: dict):
         self.send_response(status)
@@ -1502,6 +2097,9 @@ class OIDCHandler(BaseHTTPRequestHandler):
             "code_challenge_methods_supported": ["S256", "plain"],
             "scopes_supported": supported_scopes(),
             "claims_supported": supported_claims(),
+            "request_parameter_supported": REQUEST_PARAMETER_SUPPORTED,
+            "claims_parameter_supported": True,
+            "prompt_values_supported": ["none", "login", "consent"],
         }
         if DCR_ENABLED:
             meta["registration_endpoint"] = public_url("/register")
@@ -1644,6 +2242,10 @@ class OIDCHandler(BaseHTTPRequestHandler):
         issue_refresh = False
         scope = ''
         nonce = ''
+        auth_time = None
+        require_auth_time = False
+        acr = None
+        auth_code_for_tracking = None
         client_id = params.get('client_id', [''])[0] or CLIENT_ID
 
         if grant_type == 'authorization_code':
@@ -1651,9 +2253,16 @@ class OIDCHandler(BaseHTTPRequestHandler):
             code = params.get('code', [''])[0]
 
             if code not in AUTH_CODES:
-                logger.error(f"Invalid authorization code from {client_ip}: {code[:10]}...")
+                # Code reuse: revoke tokens from the first successful exchange (OIDC SHOULD).
+                if code in CONSUMED_AUTH_CODES or code in CODE_ISSUED_TOKENS:
+                    _revoke_tokens_for_code(code)
+                    logger.warning(f"Authorization code reuse from {client_ip}; tokens revoked")
+                else:
+                    logger.error(f"Invalid authorization code from {client_ip}: {code[:10]}...")
                 self.send_response(400)
                 self.send_header('Content-Type', 'application/json')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Pragma', 'no-cache')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": "invalid_grant"}).encode())
@@ -1712,8 +2321,11 @@ class OIDCHandler(BaseHTTPRequestHandler):
                     })
                     return
 
-            # Remove used code
+            # Consume code; keep a short record so reuse can revoke issued tokens
             del AUTH_CODES[code]
+            CONSUMED_AUTH_CODES[code] = {
+                'consumed_at': datetime.now(timezone.utc),
+            }
 
             # Set user data for authorization code
             custom_claims = code_data.get('custom_claims', {}) or {}
@@ -1725,6 +2337,17 @@ class OIDCHandler(BaseHTTPRequestHandler):
             client_id = code_client
             scope = code_data.get('scope', '') or ''
             nonce = code_data.get('nonce', '') or ''
+            auth_time = code_data.get('auth_time')
+            max_age = code_data.get('max_age')
+            acr_values = code_data.get('acr_values') or ''
+            require_auth_time = max_age is not None
+            acr = None
+            if isinstance(acr_values, str) and acr_values.strip():
+                acr = acr_values.split()[0]
+            custom_claims = _ensure_essential_userinfo_claims(
+                custom_claims, code_data.get('claims_request'), scope,
+            )
+            auth_code_for_tracking = code
             logger.info(f"Token issued for {user_email} from {client_ip} - roles: {user_roles} scope={scope!r}")
             issue_refresh = should_issue_refresh_token(scope)
 
@@ -1812,6 +2435,8 @@ class OIDCHandler(BaseHTTPRequestHandler):
             user_roles = rec['user_roles']
             custom_claims = dict(rec.get('custom_claims') or {})
             scope = rec.get('scope', '') or ''
+            auth_time = rec.get('auth_time')
+            require_auth_time = auth_time is not None
             # Optional down-scope on refresh
             requested = params.get('scope', [''])[0]
             if requested:
@@ -1898,40 +2523,103 @@ class OIDCHandler(BaseHTTPRequestHandler):
             user_email, client_id, user_roles, custom_claims, issue_refresh, client_ip,
             scope=scope,
             nonce=nonce,
+            auth_time=auth_time,
+            acr=acr,
+            require_auth_time=require_auth_time,
+            auth_code=auth_code_for_tracking,
         )
 
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Pragma', 'no-cache')
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(json.dumps(response).encode())
-    
-    def send_userinfo(self):
-        """Send user info"""
-        client_ip = self.client_address[0] if self.client_address else 'unknown'
 
-        # Check for Authorization header
+    def _extract_bearer_or_body_token(self) -> str:
+        """Access token from Authorization header or POST body (OIDC UserInfo)."""
         auth_header = self.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            return auth_header[7:].strip()
+        if self.command == 'POST':
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length).decode('utf-8') if content_length else ''
+            params = parse_qs(post_data)
+            return (params.get('access_token') or [''])[0]
+        return ''
 
-        if not auth_header.startswith('Bearer '):
-            logger.error(f"Missing or invalid Authorization header from {client_ip}")
+    def send_userinfo(self):
+        """Send user info (GET or POST; Bearer header or access_token form field)."""
+        client_ip = self.client_address[0] if self.client_address else 'unknown'
+        token = self._extract_bearer_or_body_token()
+
+        if not token:
+            logger.error(f"Missing or invalid access token from {client_ip}")
             self.send_response(401)
             self.send_header('Content-Type', 'application/json')
+            self.send_header('WWW-Authenticate', 'Bearer')
             self.end_headers()
             self.wfile.write(json.dumps({"error": "unauthorized"}).encode())
             return
 
-        # Extract token
-        token = auth_header[7:]  # Remove 'Bearer ' prefix
+        # Prefer server-side token record (supports revoke-on-code-reuse).
+        record = TOKEN_DATA.get(token)
+        if record is not None:
+            if record.get('revoked'):
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('WWW-Authenticate', 'Bearer error="invalid_token"')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "invalid_token"}).encode())
+                return
+            if datetime.now(timezone.utc) > record.get('expires', datetime.now(timezone.utc)):
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "token_expired"}).encode())
+                return
+            scopes = set(record.get('scopes') or _parse_scopes(record.get('scope') or ''))
+            userinfo = {'sub': record.get('sub') or record.get('username') or ''}
+            # Always return claims stored at issuance that are not housekeeping.
+            _skip = {
+                'username', 'roles', 'scope', 'scopes', 'client_id', 'expires',
+                'revoked', 'auth_time', 'nonce',
+            }
+            for key, value in record.items():
+                if key in _skip or key.startswith('_'):
+                    continue
+                userinfo[key] = value
+            if ROLES_CLAIM not in userinfo and record.get('roles') is not None:
+                userinfo[ROLES_CLAIM] = record.get('roles')
+            # Ensure full profile-scope claim set for OIDCC-5.4.
+            if 'profile' in scopes:
+                seed = {
+                    'given_name': userinfo.get('given_name') or 'Erin',
+                    'family_name': userinfo.get('family_name') or 'Patel',
+                    'name': userinfo.get('name') or '',
+                    'preferred_username': userinfo.get('preferred_username') or 'user',
+                    'email': userinfo.get('email') or f"{userinfo.get('sub') or 'user'}@{DEFAULT_EMAIL_DOMAIN}",
+                }
+                if not seed['name']:
+                    seed['name'] = f"{seed['given_name']} {seed['family_name']}".strip()
+                for key, value in _default_profile_claims(seed).items():
+                    if key == 'updated_at' or userinfo.get(key) in (None, '', 0):
+                        userinfo[key] = value
+            logger.info(f"Userinfo request from {client_ip} for user: {userinfo.get('sub')}")
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            self.wfile.write(json.dumps(userinfo).encode())
+            return
 
-        # Decode and validate JWT token (we are the issuer; signature only, no aud check)
+        # Fallback: decode JWT directly (e.g. after process restart).
         try:
             payload = jwt.decode(
                 token, RSA_PUBLIC_KEY, algorithms=["RS256"],
                 options={"verify_aud": False}
             )
-            
-            # Check if token is expired
             exp = payload.get('exp', 0)
             if datetime.now(timezone.utc).timestamp() > exp:
                 logger.warning(f"Expired token used from {client_ip}")
@@ -1941,21 +2629,13 @@ class OIDCHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"error": "token_expired"}).encode())
                 return
 
-            user_email = payload.get('email', '')
-            logger.info(f"Userinfo request from {client_ip} for user: {user_email}")
-
             userinfo = {
                 "sub": payload.get('sub', ''),
-                "email": payload.get('email', ''),
-                ROLES_CLAIM: payload.get(ROLES_CLAIM, []),
             }
-
-            # Add any custom claims from the token (omit OAuth/JWT housekeeping)
-            _skip = {'iss', 'sub', 'aud', 'exp', 'iat', 'nbf', 'jti', 'email', 'scope', 'client_id', 'nonce', ROLES_CLAIM}
+            _skip = {'iss', 'aud', 'exp', 'iat', 'nbf', 'jti', 'scope', 'client_id', 'nonce'}
             for key, value in payload.items():
                 if key not in _skip:
                     userinfo[key] = value
-
         except jwt.ExpiredSignatureError:
             logger.warning(f"Expired JWT token used from {client_ip}")
             self.send_response(401)

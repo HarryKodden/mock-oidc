@@ -25,6 +25,8 @@ def running_server():
     provider.REFRESH_TOKENS.clear()
     provider.PAM_SESSIONS.clear()
     provider.REGISTERED_CLIENTS.clear()
+    provider.CODE_ISSUED_TOKENS.clear()
+    provider.CONSUMED_AUTH_CODES.clear()
     provider.DEVICE_POLL_INTERVAL = 0  # skip slow_down between polls in tests
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), provider.OIDCHandler)
@@ -151,6 +153,17 @@ def test_configured_default_claims_merges_scopes():
     assert claims['name'] == '$name'
     assert claims['given_name'] == '$given_name'
     assert claims['family_name'] == '$family_name'
+    for claim in provider._OIDC_PROFILE_CLAIM_NAMES:
+        assert claim in claims
+
+
+def test_default_userinfo_includes_full_profile_claims():
+    info = provider.default_userinfo('openid profile')
+    for claim in provider._OIDC_PROFILE_CLAIM_NAMES:
+        assert claim in info, claim
+        assert info[claim] not in (None, '', 0)
+    assert isinstance(info['updated_at'], int)
+    assert info['updated_at'] > 0
 
 
 def test_empty_scope_defaults_to_openid():
@@ -357,12 +370,12 @@ def test_nonce_returned_in_id_token(running_server):
     )
     assert tok.status_code == 200
     body = tok.json()
-    for field in ('id_token', 'access_token'):
-        decoded = jwt.decode(
-            body[field], provider.RSA_PUBLIC_KEY, algorithms=['RS256'],
-            audience=provider.CLIENT_ID,
-        )
-        assert decoded.get('nonce') == nonce, field
+    id_claims = jwt.decode(
+        body['id_token'], provider.RSA_PUBLIC_KEY, algorithms=['RS256'],
+        audience=provider.CLIENT_ID,
+    )
+    assert id_claims.get('nonce') == nonce
+    # Access tokens are separate from ID tokens; nonce is an ID Token claim only.
 
     # nonce must not leak into UserInfo
     ui = requests.get(
@@ -1112,4 +1125,257 @@ def test_pam_weblogin_flow(running_server):
         json={"user_id": "bob@example.com"},
     )
     assert r.status_code == 401
+
+
+def _login_for_code(base, *, redirect_uri, extra=None, cookies=None):
+    import json as json_mod
+
+    data = {
+        'client_id': provider.CLIENT_ID,
+        'client_secret': provider.CLIENT_SECRET,
+        'redirect_uri': redirect_uri,
+        'response_type': 'code',
+        'scope': 'openid profile offline_access',
+        'state': 'st',
+        'nonce': 'n1',
+        'userinfo': json_mod.dumps({
+            'sub': 'alice@example.com',
+            'email': 'alice@example.com',
+            'name': 'Alice Example',
+            'groups': ['user'],
+        }),
+    }
+    if extra:
+        data.update(extra)
+    return requests.post(
+        f"{base}/authorize",
+        data=data,
+        allow_redirects=False,
+        cookies=cookies or {},
+    )
+
+
+def test_prompt_none_not_logged_in_returns_login_required(running_server):
+    base = running_server
+    r = requests.get(
+        f"{base}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': 'https://example.com/callback',
+            'response_type': 'code',
+            'scope': 'openid',
+            'prompt': 'none',
+            'state': 'xyz',
+        },
+        allow_redirects=False,
+    )
+    assert r.status_code == 302
+    loc = r.headers['Location']
+    assert 'error=login_required' in loc
+    assert 'state=xyz' in loc
+    assert 'code=' not in loc
+
+
+def test_max_age_adds_auth_time_to_id_token(running_server):
+    base = running_server
+    redirect = 'https://example.com/callback'
+    r = _login_for_code(base, redirect_uri=redirect, extra={'max_age': '10000'})
+    assert r.status_code == 302
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers['Location']).query)['code'][0]
+    tok = requests.post(
+        f"{base}/token",
+        data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    )
+    assert tok.status_code == 200
+    assert tok.headers.get('Cache-Control') == 'no-store'
+    body = tok.json()
+    id_claims = jwt.decode(
+        body['id_token'], provider.RSA_PUBLIC_KEY, algorithms=['RS256'],
+        options={'verify_aud': False},
+    )
+    assert 'auth_time' in id_claims
+    ui = requests.get(
+        f"{base}/userinfo",
+        headers={'Authorization': f"Bearer {body['access_token']}"},
+    )
+    assert ui.status_code == 200
+    assert ui.json().get('name') == 'Alice Example'
+
+
+def test_unregistered_redirect_uri_rejected(running_server, monkeypatch):
+    monkeypatch.setenv('CLIENT_REDIRECT_URIS', 'https://example.com/callback')
+    provider.STATIC_CLIENTS = provider._load_static_clients()
+    try:
+        base = running_server
+        r = requests.get(
+            f"{base}/authorize",
+            params={
+                'client_id': provider.CLIENT_ID,
+                'redirect_uri': 'https://evil.example/callback',
+                'response_type': 'code',
+                'scope': 'openid',
+            },
+            allow_redirects=False,
+        )
+        assert r.status_code == 400
+        assert 'text/html' in r.headers.get('Content-Type', '')
+        # Must not show the login form (OIDC: do not redirect; show an error page).
+        assert 'name="username"' not in r.text
+        assert 'authForm' not in r.text
+    finally:
+        monkeypatch.delenv('CLIENT_REDIRECT_URIS', raising=False)
+        provider.STATIC_CLIENTS = provider._load_static_clients()
+
+
+def test_unsigned_request_object_merges_params(running_server):
+    base = running_server
+    payload = {
+        'client_id': provider.CLIENT_ID,
+        'redirect_uri': 'https://example.com/callback',
+        'response_type': 'code',
+        'scope': 'openid',
+        'state': 'from-request',
+        'nonce': 'nonce-from-request',
+    }
+    request_jwt = jwt.encode(payload, key=None, algorithm='none')
+    r = requests.get(
+        f"{base}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'response_type': 'code',
+            'request': request_jwt,
+        },
+    )
+    assert r.status_code == 200
+    assert 'from-request' in r.text
+    assert 'nonce-from-request' in r.text
+
+
+def test_code_reuse_revokes_access_token(running_server):
+    base = running_server
+    redirect = 'https://example.com/callback'
+    r = _login_for_code(base, redirect_uri=redirect)
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers['Location']).query)['code'][0]
+    tok = requests.post(
+        f"{base}/token",
+        data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    ).json()
+    access = tok['access_token']
+    assert requests.get(
+        f"{base}/userinfo", headers={'Authorization': f'Bearer {access}'}
+    ).status_code == 200
+    reused = requests.post(
+        f"{base}/token",
+        data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    )
+    assert reused.status_code == 400
+    assert requests.get(
+        f"{base}/userinfo", headers={'Authorization': f'Bearer {access}'}
+    ).status_code == 401
+
+
+def test_authorize_post_without_login_shows_form(running_server):
+    base = running_server
+    r = requests.post(
+        f"{base}/authorize",
+        data={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': 'https://example.com/callback',
+            'response_type': 'code',
+            'scope': 'openid',
+            'state': 's',
+        },
+    )
+    assert r.status_code == 200
+    assert 'Sign In' in r.text
+
+
+def test_discovery_advertises_request_parameter(running_server):
+    base = running_server
+    doc = requests.get(f"{base}/.well-known/openid-configuration").json()
+    assert doc.get('request_parameter_supported') is True
+
+
+def test_request_object_redirect_uri_mismatch_rejected(running_server):
+    base = running_server
+    payload = {
+        'client_id': provider.CLIENT_ID,
+        'redirect_uri': 'https://example.com/callback',
+        'response_type': 'code',
+        'scope': 'openid',
+        'state': 'from-request',
+        'nonce': 'nonce-from-request',
+    }
+    request_jwt = jwt.encode(payload, key=None, algorithm='none')
+    r = requests.get(
+        f"{base}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'response_type': 'code',
+            'redirect_uri': 'https://example.com/callback_invalid',
+            'request': request_jwt,
+        },
+    )
+    assert r.status_code == 400
+    assert 'mismatch' in r.text.lower() or 'error' in r.text.lower()
+    assert 'name="username"' not in r.text
+    assert 'authForm' not in r.text
+
+
+def test_claims_essential_name_returned_in_userinfo(running_server):
+    import json as json_mod
+
+    base = running_server
+    redirect = 'https://example.com/callback'
+    claims = json_mod.dumps({'userinfo': {'name': {'essential': True}}})
+    r = requests.post(
+        f"{base}/authorize",
+        data={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': redirect,
+            'response_type': 'code',
+            'scope': 'openid',
+            'state': 'st',
+            'nonce': 'n1',
+            'claims': claims,
+            'username': 'claims-user',
+        },
+        allow_redirects=False,
+    )
+    assert r.status_code == 302
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers['Location']).query)['code'][0]
+    tok = requests.post(
+        f"{base}/token",
+        data={
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect,
+            'client_id': provider.CLIENT_ID,
+            'client_secret': provider.CLIENT_SECRET,
+        },
+    ).json()
+    ui = requests.get(
+        f"{base}/userinfo",
+        headers={'Authorization': f"Bearer {tok['access_token']}"},
+    )
+    assert ui.status_code == 200
+    assert ui.json().get('name')
 

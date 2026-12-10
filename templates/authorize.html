@@ -19,9 +19,24 @@
       <input type="hidden" name="code_challenge_method" value="{{ code_challenge_method }}">
       <input type="hidden" name="scope" value="{{ scope }}">
       <input type="hidden" name="nonce" value="{{ nonce }}">
+      <input type="hidden" name="prompt" value="{{ prompt|default('') }}">
+      <input type="hidden" name="max_age" value="{{ max_age|default('') }}">
+      <input type="hidden" name="acr_values" value="{{ acr_values|default('') }}">
+      <input type="hidden" name="request" value="{{ request|default('') }}">
+      <input type="hidden" name="claims" value="{{ claims|default('') }}">
 
       <!-- Hidden field that will receive serialized claims JSON -->
       <input type="hidden" id="userinfo" name="userinfo">
+
+      <!-- OIDF Selenium / simple login compatibility -->
+      <div class="form-group">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" autocomplete="current-password">
+      </div>
 
       <div class="form-group">
         <label>Claims</label>
