@@ -11,7 +11,7 @@ A small, standalone OpenID Connect (OIDC) test provider for local development an
 - **Discovery** — `GET /.well-known/openid-configuration` and **`GET /.well-known/oauth-authorization-server`** (RFC 8414; same metadata for MCP/Cursor AS discovery). Includes issuer, endpoints, grant types, **`scopes_supported`** / **`claims_supported`**, **`introspection_endpoint`**, **`registration_endpoint`**, **`token_endpoint_auth_methods_supported`** (including **`none`**), and **`code_challenge_methods_supported`**.
 - **Dynamic Client Registration (RFC 7591)** — `POST /register` for public clients (`token_endpoint_auth_method: "none"`). Cursor can connect with only the issuer URL (no shared `CLIENT_ID` / `CLIENT_SECRET` in `mcp.json`). Default redirect allowlist includes `http://localhost:8787/callback` and `https://www.cursor.com/agents/mcp/oauth/callback`. Public clients **must** use **PKCE S256**.
 - **Signing** — Access and ID tokens are **RS256** JWTs. **`GET /jwks`** exposes the public key with **`x5c`** (self-signed cert by default) so clients that require RS256/x5c can validate remotely.
-- **Authorization code flow** — `GET/POST /authorize` with a browser form to compose **claims** (JSON-backed rows: `sub`, `email`, `groups`, etc.). Redirects with `code`.
+- **Authorization code flow** — `GET/POST /authorize` with a browser form to compose **claims** (JSON-backed rows: `sub`, `email`, `groups`, etc.). Redirects with `code`. `redirect_uri` values that contain CR, LF, or other control characters are rejected and never written to `Location`.
 - **PKCE (RFC 7636)** — Optional for the static confidential client; **required (S256)** for DCR public clients. Pass **`code_challenge`** (and optionally **`code_challenge_method`**) on `/authorize`; if the challenge is present and the method is omitted, **`S256`** is assumed. Exchange the code at **`POST /token`** with **`code_verifier`**.
 - **Token endpoint** — `POST /token` for:
   - `grant_type=authorization_code` (with optional/required PKCE as above); returns **`refresh_token`** when **`offline_access`** is in scope (or when no scope was sent, for legacy/demo compatibility)
@@ -206,7 +206,7 @@ Defaults apply when a variable is unset.
 | `ISSUER` | `http://localhost:8888` | Issuer URL (scheme, host, port). Set when behind a proxy or different host. |
 | `CLIENT_ID` | `test-client` | Static OAuth client id; must match when `STRICT_CLIENT_AUTH` is enabled. DCR clients get their own `client_id`. |
 | `CLIENT_SECRET` | `test-secret` | Client secret for the static confidential client. |
-| `CLIENT_REDIRECT_URIS` | *(empty → any)* | Comma-separated redirect URI allowlist for `CLIENT_ID`. Empty keeps legacy mock behaviour (any redirect). Set this for OIDCC (reject unregistered redirects). |
+| `CLIENT_REDIRECT_URIS` | *(empty → any)* | Comma-separated redirect URI allowlist for `CLIENT_ID`. Empty keeps legacy mock behaviour (any redirect). Set this for OIDCC (reject unregistered redirects). CR/LF and other control characters in `redirect_uri` are always rejected. |
 | `STATIC_CLIENTS` | *(empty)* | JSON array of extra static clients, e.g. `[{"client_id":"oidf-client-2","client_secret":"…","redirect_uris":["https://…/callback"]}]`. |
 | `REQUEST_PARAMETER_SUPPORTED` | `true` | Advertise and honour OIDC `request` objects (unsigned `alg=none` for conformance). |
 | `ACCESS_TOKEN_AUDIENCE` | *(empty → client_id)* | Fixed `aud` claim for access tokens (e.g. API resource URL). When empty, `aud` is the initiating `client_id`. The JWT always also includes a `client_id` claim. |

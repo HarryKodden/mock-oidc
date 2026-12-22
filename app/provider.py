@@ -140,6 +140,17 @@ def _looks_like_hostname_only_segment(s: str) -> bool:
     ))
 
 
+# HTTP header values must not contain CTLs (RFC 7230). CR/LF enable response splitting.
+_UNSAFE_HTTP_HEADER_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def is_safe_http_header_value(value) -> bool:
+    """True when value can be written as an HTTP header without splitting the response."""
+    if value is None:
+        return False
+    return _UNSAFE_HTTP_HEADER_CHARS.search(str(value)) is None
+
+
 def _effective_base_path() -> str:
     """BASE_PATH for URL building; empty if unset or mis-set (hostname instead of path)."""
     if not BASE_PATH:
@@ -629,7 +640,11 @@ def _default_client_redirect_uris():
     env = os.getenv('CLIENT_REDIRECT_URIS', '').strip()
     if not env:
         return None
-    return [u.strip() for u in env.split(',') if u.strip()]
+    uris = [u.strip() for u in env.split(',') if u.strip()]
+    safe = [u for u in uris if is_safe_http_header_value(u)]
+    if len(safe) != len(uris):
+        logger.warning("CLIENT_REDIRECT_URIS: ignored entries with control characters")
+    return safe
 
 
 def _static_clients_raw() -> list:
@@ -688,6 +703,11 @@ def _load_static_clients() -> dict:
         redirects = entry.get('redirect_uris')
         if redirects is not None and not isinstance(redirects, list):
             redirects = None
+        if isinstance(redirects, list):
+            safe_redirects = [u for u in redirects if isinstance(u, str) and is_safe_http_header_value(u)]
+            if len(safe_redirects) != len(redirects):
+                logger.warning("STATIC_CLIENTS %s: ignored redirect_uris with control characters", cid)
+            redirects = safe_redirects
         clients[cid] = {
             'client_id': cid,
             'client_secret': entry.get('client_secret') or '',
@@ -726,7 +746,7 @@ def is_public_client(client: dict | None) -> bool:
 
 def client_redirect_allowed(client: dict | None, redirect_uri: str) -> bool:
     """Validate redirect_uri against registered client allowlist (None = any)."""
-    if not redirect_uri:
+    if not redirect_uri or not is_safe_http_header_value(redirect_uri):
         return False
     if not client:
         return False
@@ -1171,6 +1191,12 @@ class OIDCHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else 'unknown'
         logger.error(f"{self.command} {self.path} - {client_ip} - {format % args}")
 
+    def send_header(self, keyword, value):
+        """Write a response header, refusing CR/LF and other control characters."""
+        if not is_safe_http_header_value(keyword) or not is_safe_http_header_value(value):
+            raise ValueError(f"unsafe HTTP header: {keyword!r}")
+        super().send_header(keyword, value)
+
     def handle(self):
         """Handle request with error catching"""
         try:
@@ -1362,6 +1388,11 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
             self.wfile.write(json.dumps({"error": "invalid_request"}).encode())
+            return None, True
+        if not is_safe_http_header_value(redirect_uri):
+            # Never put CR/LF into Location; OIDC also forbids redirecting to an invalid URI.
+            logger.error(f"redirect_uri contains control characters from {client_ip}")
+            self._send_authorize_error_page("invalid redirect_uri")
             return None, True
 
         client = get_client(client_id)
@@ -2152,6 +2183,12 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, {
                 "error": "invalid_redirect_uri",
                 "error_description": "redirect_uris must be a non-empty array of strings",
+            })
+            return
+        if not all(is_safe_http_header_value(u) for u in redirect_uris):
+            self._send_json_error(400, {
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uri contains control characters",
             })
             return
 

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import os
 import re
 import secrets
 import threading
@@ -1378,4 +1379,85 @@ def test_claims_essential_name_returned_in_userinfo(running_server):
     )
     assert ui.status_code == 200
     assert ui.json().get('name')
+
+
+def test_authorize_rejects_crlf_redirect_uri_header_injection(running_server):
+    """CRLF in redirect_uri must not split Location or reflect HTML/JS."""
+    import socket
+    from urllib.parse import urlparse
+
+    base = running_server
+    parsed = urlparse(base)
+    payload = "\r\nContent-Type: text/html\r\n\r\n<script>alert(1)</script>"
+
+    r = requests.get(
+        f"{base}/authorize",
+        params={'client_id': provider.CLIENT_ID, 'redirect_uri': payload},
+        allow_redirects=False,
+    )
+    assert r.status_code == 400
+    assert 'Location' not in r.headers
+    assert '<script>alert(1)</script>' not in r.text
+    assert 'invalid redirect_uri' in r.text
+
+    r_form = requests.get(
+        f"{base}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': payload,
+            'response_type': 'code',
+        },
+        allow_redirects=False,
+    )
+    assert r_form.status_code == 400
+    assert 'authForm' not in r_form.text
+
+    query = (
+        'client_id=test-client&redirect_uri='
+        '%0D%0AContent-Type%3A+text%2Fhtml%0D%0A%0D%0A'
+        '%3Cscript%3Ealert%281%29%3C%2Fscript%3E'
+    )
+    req = (
+        f"GET /authorize?{query} HTTP/1.1\r\n"
+        f"Host: {parsed.hostname}:{parsed.port}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    )
+    sock = socket.create_connection((parsed.hostname, parsed.port), 5)
+    try:
+        sock.sendall(req.encode())
+        raw = b''
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        sock.close()
+    header_blob, _, body = raw.partition(b'\r\n\r\n')
+    assert b'HTTP/1.' in header_blob
+    assert b'\r\nLocation:' not in header_blob
+    assert b'Content-Type: text/html' in header_blob
+    assert b'<script>alert(1)</script>' not in body
+    assert b'invalid redirect_uri' in body
+
+
+def test_register_rejects_crlf_redirect_uri(running_server, monkeypatch):
+    monkeypatch.setenv('DCR_ALLOW_ANY_REDIRECT', 'true')
+    provider.DCR_ALLOW_ANY_REDIRECT = True
+    try:
+        r = requests.post(
+            f"{running_server}/register",
+            json={
+                'redirect_uris': ['https://example.com/cb\r\nX-Injected: 1'],
+                'token_endpoint_auth_method': 'none',
+            },
+        )
+        assert r.status_code == 400
+        assert r.json().get('error') == 'invalid_redirect_uri'
+    finally:
+        monkeypatch.delenv('DCR_ALLOW_ANY_REDIRECT', raising=False)
+        provider.DCR_ALLOW_ANY_REDIRECT = os.getenv(
+            'DCR_ALLOW_ANY_REDIRECT', 'false'
+        ).lower() in ('1', 'true', 'yes')
 
