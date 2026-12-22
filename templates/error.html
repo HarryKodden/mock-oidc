@@ -10,7 +10,7 @@
   <div class="error-container">
     <h1>Authorization Error</h1>
     <p>{{ message|default('Username is required.') }}</p>
-    <a href="javascript:history.back()">Try Again</a>
+    <a href="{{ base_path }}/">Back to home</a>
   </div>
 </body>
 </html>

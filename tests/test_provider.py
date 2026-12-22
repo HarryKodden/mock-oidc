@@ -37,6 +37,15 @@ def running_server():
     provider.PORT = port
     provider.ISSUER = f"http://127.0.0.1:{port}"
 
+    # Existing tests use these client redirect URIs; production default is only /callback.
+    os.environ['CLIENT_REDIRECT_URIS'] = ','.join([
+        'https://example.com/callback',
+        'https://example.com/cb',
+        'http://127.0.0.1:33418/done',
+        provider.oauth_callback_uri(),
+    ])
+    provider.STATIC_CLIENTS = provider._load_static_clients()
+
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.05)
@@ -1209,6 +1218,16 @@ def test_max_age_adds_auth_time_to_id_token(running_server):
     assert ui.json().get('name') == 'Alice Example'
 
 
+def _restore_test_client_redirects():
+    os.environ['CLIENT_REDIRECT_URIS'] = ','.join([
+        'https://example.com/callback',
+        'https://example.com/cb',
+        'http://127.0.0.1:33418/done',
+        provider.oauth_callback_uri(),
+    ])
+    provider.STATIC_CLIENTS = provider._load_static_clients()
+
+
 def test_unregistered_redirect_uri_rejected(running_server, monkeypatch):
     monkeypatch.setenv('CLIENT_REDIRECT_URIS', 'https://example.com/callback')
     provider.STATIC_CLIENTS = provider._load_static_clients()
@@ -1226,12 +1245,91 @@ def test_unregistered_redirect_uri_rejected(running_server, monkeypatch):
         )
         assert r.status_code == 400
         assert 'text/html' in r.headers.get('Content-Type', '')
+        assert 'Location' not in r.headers
         # Must not show the login form (OIDC: do not redirect; show an error page).
         assert 'name="username"' not in r.text
         assert 'authForm' not in r.text
     finally:
         monkeypatch.delenv('CLIENT_REDIRECT_URIS', raising=False)
-        provider.STATIC_CLIENTS = provider._load_static_clients()
+        _restore_test_client_redirects()
+
+
+def test_default_client_rejects_unregistered_redirect_uri(running_server, monkeypatch):
+    """Empty CLIENT_REDIRECT_URIS must not mean any redirect for test-client."""
+    monkeypatch.delenv('CLIENT_REDIRECT_URIS', raising=False)
+    provider.STATIC_CLIENTS = provider._load_static_clients()
+    try:
+        r = requests.get(
+            f"{running_server}/authorize",
+            params={
+                'client_id': provider.CLIENT_ID,
+                'redirect_uri': 'https://evil.example/callback',
+                'response_type': 'code',
+                'scope': 'openid',
+            },
+            allow_redirects=False,
+        )
+        assert r.status_code == 400
+        assert 'Location' not in r.headers
+        assert 'https://evil.example/callback' not in r.headers.get('Location', '')
+        assert 'authForm' not in r.text
+        assert 'redirect_uri not registered for this client' in r.text
+
+        demo = requests.get(
+            f"{running_server}/authorize",
+            params={
+                'client_id': provider.CLIENT_ID,
+                'redirect_uri': provider.oauth_callback_uri(),
+                'response_type': 'code',
+                'scope': 'openid',
+            },
+            allow_redirects=False,
+        )
+        assert demo.status_code == 200
+        assert 'authForm' in demo.text
+    finally:
+        _restore_test_client_redirects()
+
+
+def test_javascript_redirect_uri_rejected(running_server):
+    r = requests.get(
+        f"{running_server}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': 'javascript:alert(1)',
+            'response_type': 'code',
+            'scope': 'openid',
+        },
+        allow_redirects=False,
+    )
+    assert r.status_code == 400
+    assert 'Location' not in r.headers
+    loc = r.headers.get('Location', '')
+    assert 'javascript:' not in loc.lower()
+    assert 'invalid redirect_uri' in r.text
+    assert 'authForm' not in r.text
+
+
+def test_responses_include_content_security_policy(running_server):
+    for path in ('/', '/health', '/.well-known/openid-configuration'):
+        r = requests.get(f"{running_server}{path}")
+        csp = r.headers.get('Content-Security-Policy', '')
+        assert csp, f'missing CSP on {path}'
+        assert "default-src 'self'" in csp
+        assert "object-src 'none'" in csp
+        assert "frame-ancestors 'none'" in csp
+
+    authorize = requests.get(
+        f"{running_server}/authorize",
+        params={
+            'client_id': provider.CLIENT_ID,
+            'redirect_uri': 'https://example.com/callback',
+            'response_type': 'code',
+            'scope': 'openid',
+        },
+    )
+    assert authorize.status_code == 200
+    assert authorize.headers.get('Content-Security-Policy')
 
 
 def test_unsigned_request_object_merges_params(running_server):

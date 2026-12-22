@@ -47,7 +47,8 @@ ROLES_CLAIM = os.getenv('ROLES_CLAIM', 'groups').lower()
 STRICT_CLIENT_AUTH = os.getenv('STRICT_CLIENT_AUTH', 'true').lower() in ('1','true','yes')
 # Optional fixed audience for access tokens (e.g. MCP resource URL). Empty → aud = client_id.
 ACCESS_TOKEN_AUDIENCE = os.getenv('ACCESS_TOKEN_AUDIENCE', '').strip()
-# Comma-separated redirect URIs for the default CLIENT_ID. Empty → any redirect (legacy mock).
+# Comma-separated redirect URIs for the default CLIENT_ID.
+# Empty → only this mock's demo /callback (never "any" redirect).
 _CLIENT_REDIRECT_ENV = os.getenv('CLIENT_REDIRECT_URIS', '').strip()
 # Extra static clients as JSON array:
 #   [{"client_id":"oidf-client","client_secret":"oidf-secret","redirect_uris":["https://…/callback"]}]
@@ -142,6 +143,20 @@ def _looks_like_hostname_only_segment(s: str) -> bool:
 
 # HTTP header values must not contain CTLs (RFC 7230). CR/LF enable response splitting.
 _UNSAFE_HTTP_HEADER_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+# Redirects may only use http(s). javascript:, data:, and other schemes are never written to Location.
+_ALLOWED_REDIRECT_SCHEMES = frozenset({'http', 'https'})
+# form-action must allow http(s) so authorize POST can 302 to a registered client redirect_uri.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self' http: https:"
+)
 
 
 def is_safe_http_header_value(value) -> bool:
@@ -149,6 +164,29 @@ def is_safe_http_header_value(value) -> bool:
     if value is None:
         return False
     return _UNSAFE_HTTP_HEADER_CHARS.search(str(value)) is None
+
+
+def is_safe_redirect_uri(value) -> bool:
+    """True when redirect_uri is safe to register and to write into a Location header."""
+    if not value or not isinstance(value, str):
+        return False
+    if not is_safe_http_header_value(value):
+        return False
+    parsed = urlparse(value)
+    if (parsed.scheme or '').lower() not in _ALLOWED_REDIRECT_SCHEMES:
+        return False
+    if not parsed.netloc:
+        return False
+    return True
+
+
+def _filter_safe_redirect_uris(uris) -> list[str]:
+    """Keep only http(s) redirect URIs that are safe as HTTP header values."""
+    safe = []
+    for uri in uris:
+        if isinstance(uri, str) and is_safe_redirect_uri(uri):
+            safe.append(uri)
+    return safe
 
 
 def _effective_base_path() -> str:
@@ -190,12 +228,14 @@ def oauth_callback_uri() -> str:
 def dcr_allowed_redirect_uris() -> list[str]:
     """Redirect URIs accepted by Dynamic Client Registration."""
     if _DCR_REDIRECT_ENV:
-        return [u.strip() for u in _DCR_REDIRECT_ENV.split(',') if u.strip()]
+        return _filter_safe_redirect_uris(
+            u.strip() for u in _DCR_REDIRECT_ENV.split(',') if u.strip()
+        )
     uris = list(_CURSOR_REDIRECT_URIS)
     demo = oauth_callback_uri()
     if demo not in uris:
         uris.append(demo)
-    return uris
+    return _filter_safe_redirect_uris(uris)
 
 
 def resolve_access_token_audience(client_id: str) -> str:
@@ -635,15 +675,21 @@ CODE_ISSUED_TOKENS = {}
 CONSUMED_AUTH_CODES = {}
 
 
+def _builtin_default_redirect_uris() -> list[str]:
+    """Demo /callback for this issuer — the default allowlist when CLIENT_REDIRECT_URIS is empty."""
+    demo = oauth_callback_uri()
+    return [demo] if is_safe_redirect_uri(demo) else []
+
+
 def _default_client_redirect_uris():
-    """None = allow any; otherwise an explicit allowlist for CLIENT_ID."""
+    """Explicit allowlist for CLIENT_ID. Empty env → demo /callback only (never any)."""
     env = os.getenv('CLIENT_REDIRECT_URIS', '').strip()
     if not env:
-        return None
+        return _builtin_default_redirect_uris()
     uris = [u.strip() for u in env.split(',') if u.strip()]
-    safe = [u for u in uris if is_safe_http_header_value(u)]
+    safe = _filter_safe_redirect_uris(uris)
     if len(safe) != len(uris):
-        logger.warning("CLIENT_REDIRECT_URIS: ignored entries with control characters")
+        logger.warning("CLIENT_REDIRECT_URIS: ignored unsafe or non-http(s) entries")
     return safe
 
 
@@ -684,6 +730,7 @@ def _load_static_clients() -> dict:
             'client_secret': CLIENT_SECRET,
             'token_endpoint_auth_method': 'client_secret_basic',
             'redirect_uris': _default_client_redirect_uris(),
+            'builtin_default': True,
             'grant_types': [
                 'authorization_code',
                 'refresh_token',
@@ -701,12 +748,14 @@ def _load_static_clients() -> dict:
         if not cid:
             continue
         redirects = entry.get('redirect_uris')
-        if redirects is not None and not isinstance(redirects, list):
-            redirects = None
-        if isinstance(redirects, list):
-            safe_redirects = [u for u in redirects if isinstance(u, str) and is_safe_http_header_value(u)]
+        if not isinstance(redirects, list):
+            redirects = []
+        else:
+            safe_redirects = _filter_safe_redirect_uris(redirects)
             if len(safe_redirects) != len(redirects):
-                logger.warning("STATIC_CLIENTS %s: ignored redirect_uris with control characters", cid)
+                logger.warning(
+                    "STATIC_CLIENTS %s: ignored unsafe or non-http(s) redirect_uris", cid
+                )
             redirects = safe_redirects
         clients[cid] = {
             'client_id': cid,
@@ -733,7 +782,13 @@ def get_client(client_id: str):
     if not client_id:
         return None
     if client_id in STATIC_CLIENTS:
-        return STATIC_CLIENTS[client_id]
+        client = STATIC_CLIENTS[client_id]
+        if client.get('builtin_default'):
+            # Recompute so ISSUER / CLIENT_REDIRECT_URIS changes (tests) take effect.
+            refreshed = dict(client)
+            refreshed['redirect_uris'] = _default_client_redirect_uris()
+            return refreshed
+        return client
     return REGISTERED_CLIENTS.get(client_id)
 
 
@@ -745,14 +800,12 @@ def is_public_client(client: dict | None) -> bool:
 
 
 def client_redirect_allowed(client: dict | None, redirect_uri: str) -> bool:
-    """Validate redirect_uri against registered client allowlist (None = any)."""
-    if not redirect_uri or not is_safe_http_header_value(redirect_uri):
+    """Validate redirect_uri against the registered client allowlist."""
+    if not is_safe_redirect_uri(redirect_uri):
         return False
     if not client:
         return False
-    allowed = client.get('redirect_uris')
-    if allowed is None:
-        return True
+    allowed = client.get('redirect_uris') or []
     return redirect_uri in allowed
 
 
@@ -1191,11 +1244,23 @@ class OIDCHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else 'unknown'
         logger.error(f"{self.command} {self.path} - {client_ip} - {format % args}")
 
+    def send_response(self, code, message=None):
+        self._csp_header_sent = False
+        super().send_response(code, message)
+
     def send_header(self, keyword, value):
         """Write a response header, refusing CR/LF and other control characters."""
         if not is_safe_http_header_value(keyword) or not is_safe_http_header_value(value):
             raise ValueError(f"unsafe HTTP header: {keyword!r}")
+        if str(keyword).lower() == 'content-security-policy':
+            self._csp_header_sent = True
         super().send_header(keyword, value)
+
+    def end_headers(self):
+        """Finish headers, always attaching Content-Security-Policy."""
+        if not getattr(self, '_csp_header_sent', False):
+            self.send_header('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+        super().end_headers()
 
     def handle(self):
         """Handle request with error catching"""
@@ -1389,9 +1454,9 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"error": "invalid_request"}).encode())
             return None, True
-        if not is_safe_http_header_value(redirect_uri):
-            # Never put CR/LF into Location; OIDC also forbids redirecting to an invalid URI.
-            logger.error(f"redirect_uri contains control characters from {client_ip}")
+        if not is_safe_redirect_uri(redirect_uri):
+            # Never put CR/LF, javascript:, or other unsafe URIs into Location.
+            logger.error(f"invalid redirect_uri from {client_ip}")
             self._send_authorize_error_page("invalid redirect_uri")
             return None, True
 
@@ -1401,8 +1466,7 @@ class OIDCHandler(BaseHTTPRequestHandler):
             self._send_json_error(400, {"error": "invalid_client", "error_description": "unknown client_id"})
             return None, True
         if client is None and not STRICT_CLIENT_AUTH and client_id:
-            # Permissive unknown client — still require an explicit redirect allowlist
-            # when CLIENT_REDIRECT_URIS is configured, otherwise keep legacy "any".
+            # Permissive unknown client — still bound to the default redirect allowlist.
             client = {
                 'client_id': client_id,
                 'client_secret': '',
@@ -2185,10 +2249,10 @@ class OIDCHandler(BaseHTTPRequestHandler):
                 "error_description": "redirect_uris must be a non-empty array of strings",
             })
             return
-        if not all(is_safe_http_header_value(u) for u in redirect_uris):
+        if not all(is_safe_redirect_uri(u) for u in redirect_uris):
             self._send_json_error(400, {
                 "error": "invalid_redirect_uri",
-                "error_description": "redirect_uri contains control characters",
+                "error_description": "redirect_uri must be an http(s) URL without control characters",
             })
             return
 
@@ -3256,6 +3320,7 @@ def main():
     for scope_name, env_key, claims, source in _iter_default_claims_config():
         logger.info(f"  scope={scope_name!r} {env_key}={json.dumps(claims)} ({source})")
     logger.info(f"Strict client auth: {STRICT_CLIENT_AUTH}")
+    logger.info(f"Client redirect URIs: {_default_client_redirect_uris()}")
     logger.info(f"Access token audience: {ACCESS_TOKEN_AUDIENCE or '(client_id)'}")
     logger.info(f"DCR enabled: {DCR_ENABLED}")
     if DCR_ENABLED:
